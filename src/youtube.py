@@ -12,11 +12,19 @@ from selenium.webdriver.support.ui import WebDriverWait
 from src.video_element import ClickableVideoElement
 
 
+def _time_str_to_seconds(time_str: str) -> int:
+    """Converts a time string of format H:M:S or M:S to seconds"""
+    parts = time_str.split(":")
+    seconds = 0
+    for i, part in enumerate(reversed(parts)):
+        seconds += int(part) * (60 ** i)
+    return seconds
+
+
 def watch_current_video(driver: WebDriver, max_time: int = 420) -> None:
     """Watches the YouTube video on the currently selected page.
     Arguments:
     driver - The webdriver, it has to be navigated to a YouTube video before calling this function.
-    with_progress - If true, periodically print the watch progress.
     max_time - Maximum time spent watching this video before aborting.
     """
 
@@ -26,11 +34,6 @@ def watch_current_video(driver: WebDriver, max_time: int = 420) -> None:
     )
     start_time = time.time()
     logging.info("Started watching")
-    current_time_elem = driver.find_element_by_css_selector("span.ytp-time-current")
-    duration_time_elem = driver.find_element_by_css_selector("span.ytp-time-duration")
-
-    # The watch next video button gets created later I guess ¯\_(ツ)_/¯
-    up_next_button_elem = None
 
     # We wiggle the virtual mouse to prevent YouTube from hiding the player controls,
     # because we read the watched time from there
@@ -41,28 +44,40 @@ def watch_current_video(driver: WebDriver, max_time: int = 420) -> None:
     wiggle_mouse.pause(1)
     wiggle_mouse.move_by_offset(-10, 0)
     move_to_player.perform()
+
+    duration_in_seconds = 0
+    duration_str = "0:00"
+    # The duration is not always available from the start
+    while duration_in_seconds < 1:
+        wiggle_mouse.perform()
+        try:
+            duration_time_elem = driver.find_element(by=By.CSS_SELECTOR, value="span.ytp-time-duration")
+            duration_str = duration_time_elem.get_attribute("textContent")
+            if duration_str:
+                duration_in_seconds = _time_str_to_seconds(duration_str)
+        except:
+            pass  # It's fine if the element is not found, we just try again
+        time.sleep(1)
+
     while True:
         # The buttom time bar won't update if it is not visible so move the mouse to show it
         wiggle_mouse.perform()
-        logging.info(
-            f'{current_time_elem.get_attribute("textContent")} of {duration_time_elem.get_attribute("textContent")}'
-        )
+
+        current_time_elem = driver.find_element(by=By.CSS_SELECTOR, value="span.ytp-time-current")
+        current_time_str = current_time_elem.get_attribute("textContent")
+        current_time_in_seconds = _time_str_to_seconds(current_time_str)
+
+        logging.info(f"{current_time_str} of {duration_str}")
+
+        if duration_in_seconds > 0 and current_time_in_seconds >= duration_in_seconds - 5:
+            logging.info("Video finished watching.")
+            break
 
         # Resting is important
         time.sleep(5)
 
-        # If the 'Up next' screen is showing, we are done watching this video
-        try:
-            if up_next_button_elem:
-                if up_next_button_elem.is_displayed():
-                    break
-            else:
-                up_next_button_elem = driver.find_element_by_class_name("ytp-autonav-endscreen-upnext-button")
-        except:
-            # The next button is created lazily, so sometimes its missing
-            logging.warning("No next button found while watching video")
-
         if time.time() - start_time >= max_time:
+            logging.warning(f"Stopped watching video after {max_time} seconds.")
             break
 
     logging.info("finished watching video")
@@ -70,15 +85,30 @@ def watch_current_video(driver: WebDriver, max_time: int = 420) -> None:
 
 def close_privacy_popup(driver: WebDriver) -> None:
     """YouTube shows a cookie/privacy disclaimer on the first visit which prevents any other action.
-    This functions sets the CONSENT cookie before visiting YouTube.
+    This function waits for the privacy pop-up to appear and clicks the 'Accept all' button.
     """
-    # To set cookies we need to visit the domain first. To avoid visiting the real website too early, we use robots.txt
-    # Originally for web crawlers, but serves as a plain page for any domain.
-    # https://en.wikipedia.org/wiki/Robots_exclusion_standard
-    driver.get("https://www.youtube.com/robots.txt")
-    driver.add_cookie({"name": "CONSENT", "value": "YES+US.en", "secure": True})
-    # YouTube will ask if the user wants to sign in on the first visit, clicking no thanks is easy enough
     driver.get("https://www.youtube.com/")
+
+    accept_selectors = [
+        "//button[@aria-label='Accept the use of cookies and other data for the purposes described']",
+        "//button[.//span[text()='Accept all']]",
+        "//button[contains(., 'Accept all')]",
+        "//button[contains(., 'ACCEPT ALL')]",
+        "//button[contains(., 'Accept')]",
+    ]
+
+    for selector in accept_selectors:
+        try:
+            accept_button = WebDriverWait(driver, 5).until(EC.element_to_be_clickable((By.XPATH, selector)))
+            accept_button.click()
+            logging.info("Clicked privacy consent accept button.")
+            break
+        except:
+            logging.debug(f"Could not find privacy consent accept button with selector: {selector}")
+    else:
+        logging.warning("Could not find or click the privacy consent accept button with any of the selectors.")
+
+    # YouTube will ask if the user wants to sign in on the first visit, clicking no thanks is easy enough
     try:
         no_thanks_btn = WebDriverWait(driver, 20).until(
             EC.element_to_be_clickable((By.CSS_SELECTOR, 'tp-yt-paper-button[aria-label^="No"][aria-label$="thanks"]'))
@@ -91,8 +121,10 @@ def close_privacy_popup(driver: WebDriver) -> None:
 def is_livestream(video_element: WebElement) -> bool:
     """Checks if the given video_element is a livestream instead of a regular video"""
     try:
-        badge = video_element.find_element_by_xpath("div[1]/div/ytd-badge-supported-renderer/div[1]/span")
-        return badge.get_attribute("innerText") == "LIVE NOW"
+        badge = video_element.find_element(
+            by=By.XPATH, value=".//ytd-badge-supported-renderer//span[contains(text(),'LIVE')]"
+        )
+        return badge.is_displayed()
     except:
         return False
 
@@ -110,7 +142,7 @@ def do_search(driver: WebDriver, search_term: str) -> List[ClickableVideoElement
     WebDriverWait(driver, 20).until(EC.element_to_be_clickable((By.TAG_NAME, "ytd-video-renderer")))
 
     # Get all results
-    video_title_elems = driver.find_elements_by_tag_name("ytd-video-renderer")
+    video_title_elems = driver.find_elements(by=By.TAG_NAME, value="ytd-video-renderer")
     videos = []
     for element in video_title_elems:
         if not is_livestream(element):
@@ -129,7 +161,7 @@ def get_video_suggestions(driver: WebDriver, suggestion_count: int = 1) -> List[
         )
     )
 
-    yt_app = driver.find_element_by_tag_name("ytd-app")
+    yt_app = driver.find_element(by=By.TAG_NAME, value="ytd-app")
 
     suggestions = []
     prev_suggestion_count = -1
@@ -148,8 +180,8 @@ def get_video_suggestions(driver: WebDriver, suggestion_count: int = 1) -> List[
             logging.warning("Suggestion scroller failed to detect spinner")
         prev_suggestion_count = len(suggestions)
         # Suggestions are not recycled, the total amount of elements is accurate
-        suggestions = driver.find_elements_by_css_selector(
-            "ytd-compact-video-renderer.ytd-watch-next-secondary-results-renderer"
+        suggestions = driver.find_elements(
+            by=By.CSS_SELECTOR, value="ytd-compact-video-renderer.ytd-watch-next-secondary-results-renderer"
         )
 
     # Enough suggestions are displayed, we can collect them
@@ -165,12 +197,9 @@ def get_channel_videos(driver: WebDriver, channel_url: str) -> List[ClickableVid
     driver.get(f"{channel_url}/videos")
     # Wait for results page to load
     WebDriverWait(driver, 20).until(EC.element_to_be_clickable((By.TAG_NAME, "ytd-grid-video-renderer")))
-    channel_name = driver.find_element_by_css_selector(
-        "ytd-channel-name.ytd-c4-tabbed-header-renderer > div:nth-child(1) > div:nth-child(1) > "
-        "yt-formatted-string:nth-child(1) "
-    ).text
+    channel_name = driver.find_element(by=By.CSS_SELECTOR, value="ytd-channel-name yt-formatted-string").text
     # Get all results
-    video_title_elems = driver.find_elements_by_tag_name("ytd-grid-video-renderer")
+    video_title_elems = driver.find_elements(by=By.TAG_NAME, value="ytd-grid-video-renderer")
     videos = []
     for element in video_title_elems:
         if not is_livestream(element):
